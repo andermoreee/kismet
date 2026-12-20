@@ -1,0 +1,358 @@
+rules_version = '2';
+// KISMET on the free Spark plan: there is no server code, so these rules ARE the backend.
+// Anything a rule cannot verify is called out in README "Honest limitations".
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- identity ----------
+    function authed() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function isAdmin() { return authed() && request.auth.token.admin == true; }   // set only via Admin SDK script on your machine
+    function isSelf(uid) { return authed() && request.auth.uid == uid; }
+    function reserved() { return ['ander', 'angrymario']; }
+
+    // ---------- standing: bans, suspensions, kicks ----------
+    function modOf(uid) { return get(/databases/$(database)/documents/moderation/$(uid)).data; }
+    function okStatus(m) {
+      return m.status == 'active' || (m.status == 'suspended' && m.get('until', null) != null && m.until < request.time);
+    }
+    // A kick revokes every session that signed in before it: compare token auth_time to kickedAt.
+    function notKicked(m) { return m.get('kickedAt', null) == null || m.kickedAt.toMillis() <= request.auth.token.auth_time * 1000; }
+    function selfOk() { let m = modOf(request.auth.uid); return okStatus(m) && notKicked(m); }
+    function standing(uid) { return okStatus(modOf(uid)); }
+
+    function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+    function pairKey(a, b) { return a < b ? a + '_' + b : b + '_' + a; }
+
+    function peerVisible(other) {
+      let p = /databases/$(database)/documents/peers/$(request.auth.uid)/with/$(other);
+      return exists(p) && get(p).data.visibleUntil > request.time;
+    }
+
+    // ---------- admin actions must carry a matching, immutable audit entry created in the same batch ----------
+    function auditOk(ref, target, actions) {
+      let a = getAfter(/databases/$(database)/documents/auditLogs/$(ref)).data;
+      return a.adminUid == request.auth.uid && a.targetUid == target && a.action in actions && a.createdAt == request.time;
+    }
+    function targetIsNotAdmin(target) {
+      return target != request.auth.uid
+        && !(get(/databases/$(database)/documents/users/$(target)).data.usernameLower in reserved());
+    }
+
+    // =========================================================== profiles
+    match /users/{uid} {
+      allow get: if isAdmin() || isSelf(uid) || (authed() && selfOk() && peerVisible(uid));
+      allow list: if isAdmin();
+
+      function validNew(d) {
+        return d.keys().hasOnly(['username', 'usernameLower', 'bio', 'country', 'interests', 'createdAt', 'verified', 'hasPhoto', 'photoVersion', 'lastSeenAt'])
+          && d.username is string && d.username.matches('^[A-Za-z0-9_]{3,20}$') && d.usernameLower == d.username.lower()
+          && d.bio is string && d.bio.size() <= 160
+          && d.country is string && d.country.matches('^[A-Z]{2}$')
+          && d.interests is list && d.interests.size() <= 6
+          && d.createdAt == request.time && d.lastSeenAt == request.time
+          && d.verified == false && d.hasPhoto == false && d.photoVersion == 0;
+      }
+      allow create: if isSelf(uid) && validNew(request.resource.data)
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.usernameLower)).data.uid == uid
+        && existsAfter(/databases/$(database)/documents/userPrivate/$(uid))
+        && existsAfter(/databases/$(database)/documents/moderation/$(uid))
+        && existsAfter(/databases/$(database)/documents/pool/$(uid));
+
+      allow update: if (isSelf(uid) && selfOk()
+          && onlyChanges(['bio', 'country', 'interests', 'lastSeenAt', 'hasPhoto', 'photoVersion'])
+          && request.resource.data.bio is string && request.resource.data.bio.size() <= 160
+          && request.resource.data.country.matches('^[A-Z]{2}$')
+          && request.resource.data.interests is list && request.resource.data.interests.size() <= 6
+          && request.resource.data.photoVersion is int && request.resource.data.hasPhoto is bool)
+        || (isAdmin() && onlyChanges(['verified', 'auditRef']) && request.resource.data.verified is bool
+          && auditOk(request.resource.data.auditRef, uid, ['verify', 'unverify']));
+      allow delete: if isSelf(uid);
+    }
+
+    match /usernames/{name} {
+      allow get: if authed();
+      allow create: if authed() && request.resource.data.keys().hasOnly(['uid']) && isSelf(request.resource.data.uid)
+        && name.matches('^[a-z0-9_]{3,20}$')
+        && (!(name in reserved()) || isAdmin())                      // @ANDER / @ANGRYMARIO need the server-granted admin claim
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.usernameLower == name;
+      allow delete: if isSelf(resource.data.uid);
+    }
+
+    match /userPrivate/{uid} {
+      allow get: if isSelf(uid);
+      allow create: if isSelf(uid) && request.resource.data.keys().hasOnly(['birthDate', 'createdAt'])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.birthDate is string && request.resource.data.birthDate.matches('^(19|20)[0-9]{2}-[0-9]{2}-[0-9]{2}$')
+        && ageOk(request.resource.data.birthDate);
+      allow delete: if isSelf(uid);
+      function ageOk(b) {
+        let p = b.split('-'); let y = int(p[0]); let m = int(p[1]); let d = int(p[2]); let t = request.time;
+        return m >= 1 && m <= 12 && d >= 1 && d <= 31
+          && (y < t.year() - 18 || (y == t.year() - 18 && (m < t.month() || (m == t.month() && d <= t.day()))));
+      }
+    }
+
+    match /avatars/{uid} {
+      allow get: if isAdmin() || isSelf(uid) || (authed() && selfOk() && peerVisible(uid));
+      allow create, update: if isSelf(uid) && selfOk() && request.resource.data.keys().hasOnly(['bytes', 'mime', 'v'])
+        && request.resource.data.bytes is bytes && request.resource.data.bytes.size() <= 60000
+        && request.resource.data.mime in ['image/webp', 'image/jpeg'] && request.resource.data.v is int;
+      allow delete: if isSelf(uid);
+    }
+
+    // trusted time: write serverTimestamp, read it back, derive the offset to the real clock
+    match /clock/{uid} {
+      allow get: if isSelf(uid);
+      allow create, update: if isSelf(uid) && request.resource.data.keys().hasOnly(['t']) && request.resource.data.t == request.time;
+    }
+
+    // =========================================================== moderation
+    match /moderation/{uid} {
+      allow get: if isSelf(uid) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSelf(uid) && request.resource.data.keys().hasOnly(['status']) && request.resource.data.status == 'active';
+      function validMod(d, old) {
+        return d.keys().hasOnly(['status', 'type', 'reason', 'actionAt', 'until', 'appealContact', 'kickedAt', 'kickReason', 'auditRef'])
+          && d.status in ['active', 'suspended', 'banned']
+          && (d.status == 'active' || (d.reason is string && d.reason.size() >= 5 && d.reason.size() <= 500 && d.actionAt == request.time))
+          && (d.get('kickedAt', null) == old.get('kickedAt', null) || d.kickedAt == request.time)
+          && (d.status != 'suspended' || (d.until is timestamp && d.until > request.time && d.until < request.time + duration.value(90, 'd')));
+      }
+      allow update: if isAdmin() && targetIsNotAdmin(uid) && validMod(request.resource.data, resource.data)
+        && auditOk(request.resource.data.auditRef, uid, ['ban', 'suspend', 'unban', 'kick']);
+    }
+
+    match /warnings/{id} {
+      allow get, list: if isAdmin() || (authed() && resource.data.uid == request.auth.uid);
+      allow create: if isAdmin() && targetIsNotAdmin(request.resource.data.uid)
+        && request.resource.data.keys().hasOnly(['uid', 'category', 'severity', 'explanation', 'issuedBy', 'issuedByUid', 'createdAt', 'acknowledgedAt', 'auditRef'])
+        && request.resource.data.category in ['harassment', 'spam', 'inappropriate_content', 'impersonation', 'underage', 'other']
+        && request.resource.data.severity in ['low', 'medium', 'high']
+        && request.resource.data.explanation is string && request.resource.data.explanation.size() >= 5 && request.resource.data.explanation.size() <= 600
+        && request.resource.data.issuedByUid == request.auth.uid && request.resource.data.createdAt == request.time && request.resource.data.acknowledgedAt == null
+        && request.resource.data.issuedBy == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username
+        && auditOk(request.resource.data.auditRef, request.resource.data.uid, ['warn']);
+      allow update: if authed() && resource.data.uid == request.auth.uid && onlyChanges(['acknowledgedAt']) && request.resource.data.acknowledgedAt == request.time;
+    }
+
+    // append-only; nobody (not even an admin) can edit or delete an entry
+    match /auditLogs/{id} {
+      allow get, list: if isAdmin();
+      allow create: if isAdmin()
+        && request.resource.data.keys().hasOnly(['adminUid', 'adminUsername', 'action', 'targetUid', 'reason', 'metadata', 'createdAt'])
+        && request.resource.data.adminUid == request.auth.uid && request.resource.data.createdAt == request.time
+        && request.resource.data.adminUsername == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.username
+        && request.resource.data.action in ['verify', 'unverify', 'warn', 'kick', 'suspend', 'ban', 'unban', 'report_investigating', 'report_resolved', 'report_dismissed']
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 600 && request.resource.data.metadata is map;
+    }
+
+    match /reports/{rid} {
+      allow get, list: if isAdmin();
+      // id = reporter_reported_(messageId|user): one report per target/message per reporter, no flooding
+      allow create: if authed() && selfOk()
+        && request.resource.data.keys().hasOnly(['reporterId', 'reportedId', 'category', 'reason', 'connectionId', 'messageId', 'status', 'createdAt', 'source'])
+        && request.resource.data.reporterId == request.auth.uid && request.resource.data.reportedId is string && request.resource.data.reportedId != request.auth.uid
+        && request.resource.data.category in ['harassment', 'spam', 'inappropriate_image', 'inappropriate_behavior', 'suspicious_account', 'underage', 'other']
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 600
+        && request.resource.data.status == 'pending' && request.resource.data.source == 'user' && request.resource.data.createdAt == request.time
+        && rid == request.auth.uid + '_' + request.resource.data.reportedId + '_' + (request.resource.data.messageId == null ? 'user' : request.resource.data.messageId)
+        && (request.resource.data.connectionId == null
+            ? exists(/databases/$(database)/documents/users/$(request.resource.data.reportedId))
+            : (get(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds.hasAll([request.auth.uid, request.resource.data.reportedId])
+               && existsAfter(/databases/$(database)/documents/reportedConnections/$(request.resource.data.connectionId))));
+      allow update: if isAdmin() && onlyChanges(['status', 'resolutionNote', 'handledBy', 'handledAt', 'auditRef'])
+        && request.resource.data.status in ['investigating', 'resolved', 'dismissed'] && request.resource.data.handledAt == request.time
+        && auditOk(request.resource.data.auditRef, resource.data.reportedId, ['report_investigating', 'report_resolved', 'report_dismissed']);
+    }
+    // marks a conversation as evidence: admins may read it, and retention deletion is blocked
+    match /reportedConnections/{cid} {
+      allow get, list: if isAdmin();
+      allow create, update: if authed() && request.resource.data.keys().hasOnly(['by', 'at']) && request.resource.data.by == request.auth.uid && request.resource.data.at == request.time
+        && request.auth.uid in get(/databases/$(database)/documents/connections/$(cid)).data.memberIds;
+    }
+
+    // =========================================================== blocking
+    match /blocks/{uid}/blocked/{other} {
+      allow get, list: if isSelf(uid) || isAdmin();
+      allow create: if isSelf(uid) && selfOk() && other != uid && request.resource.data.keys().hasOnly(['at']) && request.resource.data.at == request.time;
+      allow delete: if isSelf(uid);
+    }
+
+    // =========================================================== matching
+    // One doc per user. busyUntil = end of their live connection (or "now" when free).
+    match /pool/{uid} {
+      allow get, list: if authed();
+      allow create: if isSelf(uid) && request.resource.data.keys().hasOnly(['country', 'beat', 'busyUntil', 'matchable'])
+        && request.resource.data.country.matches('^[A-Z]{2}$') && request.resource.data.beat == request.time
+        && request.resource.data.busyUntil == request.time && request.resource.data.matchable == true;
+      allow update: if
+        // (a) heartbeat / pause toggle
+        (isSelf(uid) && selfOk() && onlyChanges(['beat', 'matchable', 'country']) && request.resource.data.beat == request.time
+          && request.resource.data.matchable is bool && request.resource.data.country.matches('^[A-Z]{2}$'))
+        // (b) free my own slot once my connection is no longer active (blocked / closed by moderation)
+        || (isSelf(uid) && onlyChanges(['busyUntil', 'beat']) && request.resource.data.busyUntil == request.time
+          && resource.data.get('connectionId', null) != null
+          && get(/databases/$(database)/documents/connections/$(resource.data.connectionId)).data.status != 'active')
+        // (c) a pairing: either member links both pool docs to the new connection
+        || (authed() && onlyChanges(['busyUntil', 'connectionId']) && resource.data.busyUntil <= request.time
+          && request.auth.uid in getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds
+          && uid in getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds
+          && request.resource.data.busyUntil == getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.expiresAt);
+      allow delete: if isSelf(uid);
+    }
+
+    match /peers/{uid}/with/{other} {
+      allow get: if isSelf(uid);
+      allow create, update: if authed() && request.resource.data.keys().hasOnly(['connectionId', 'visibleUntil']) && uid != other
+        && request.auth.uid in getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds
+        && getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds.hasAll([uid, other])
+        && request.resource.data.visibleUntil == getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.expiresAt + duration.value(48, 'h');
+      // blocking hides the other person's profile & photo
+      allow delete: if (isSelf(uid) && existsAfter(/databases/$(database)/documents/blocks/$(uid)/blocked/$(other)))
+        || (isSelf(other) && existsAfter(/databases/$(database)/documents/blocks/$(other)/blocked/$(uid)));
+    }
+
+    // same pair cannot be matched twice in one calendar month: doc id = pair + year-month
+    match /matchHistory/{id} {
+      allow create, update: if authed() && request.resource.data.keys().hasOnly(['connectionId'])
+        && request.auth.uid in getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds
+        && id == pairKey(getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds[0],
+                         getAfter(/databases/$(database)/documents/connections/$(request.resource.data.connectionId)).data.memberIds[1])
+                 + '_' + string(request.time.year()) + '-' + string(request.time.month());
+    }
+
+    // =========================================================== connections & chat
+    match /connections/{cid} {
+      allow get, list: if authed() && request.auth.uid in resource.data.memberIds && selfOk();
+      allow get: if isAdmin() && exists(/databases/$(database)/documents/reportedConnections/$(cid));
+
+      function canPair(a, b) {
+        let pa = get(/databases/$(database)/documents/pool/$(a)).data;
+        let pb = get(/databases/$(database)/documents/pool/$(b)).data;
+        let ma = modOf(a);
+        let mb = modOf(b);
+        return pa.matchable == true && pb.matchable == true
+          && pa.busyUntil <= request.time && pb.busyUntil <= request.time
+          && pa.beat + duration.value(72, 'h') > request.time && pb.beat + duration.value(72, 'h') > request.time
+          && okStatus(ma) && okStatus(mb) && notKicked(request.auth.uid == a ? ma : mb)
+          && !exists(/databases/$(database)/documents/blocks/$(a)/blocked/$(b))
+          && !exists(/databases/$(database)/documents/blocks/$(b)/blocked/$(a))
+          && !exists(/databases/$(database)/documents/matchHistory/$(pairKey(a, b) + '_' + string(request.time.year()) + '-' + string(request.time.month())))
+          && getAfter(/databases/$(database)/documents/pool/$(a)).data.get('connectionId', null) == cid
+          && getAfter(/databases/$(database)/documents/pool/$(b)).data.get('connectionId', null) == cid;
+      }
+      allow create: if authed() && request.resource.data.keys().hasOnly(['memberIds', 'status', 'startedAt', 'expiresAt'])
+        && request.resource.data.memberIds is list && request.resource.data.memberIds.size() == 2
+        && request.auth.uid in request.resource.data.memberIds
+        && request.resource.data.memberIds[0] != request.resource.data.memberIds[1]
+        && request.resource.data.status == 'active' && request.resource.data.startedAt == request.time
+        // a client cannot know request.time exactly, so expiry may differ from now+24h by at most 5 minutes
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt >= request.time + duration.value(24, 'h') - duration.value(5, 'm')
+        && request.resource.data.expiresAt <= request.time + duration.value(24, 'h') + duration.value(5, 'm')
+        && canPair(request.resource.data.memberIds[0], request.resource.data.memberIds[1]);
+
+      // a member ends the connection by blocking; an admin ends it with a ban/suspension (audited)
+      allow update: if (authed() && request.auth.uid in resource.data.memberIds && onlyChanges(['status', 'closedReason']) && request.resource.data.status == 'blocked'
+          && existsAfter(/databases/$(database)/documents/blocks/$(request.auth.uid)/blocked/$(resource.data.memberIds[0] == request.auth.uid ? resource.data.memberIds[1] : resource.data.memberIds[0])))
+        || (isAdmin() && onlyChanges(['status', 'closedReason', 'closedFor', 'auditRef']) && request.resource.data.status == 'closed'
+          && auditOk(request.resource.data.auditRef, request.resource.data.closedFor, ['ban', 'suspend']));
+
+      function conn() { return get(/databases/$(database)/documents/connections/$(cid)).data; }
+      function isMem(c) { return authed() && request.auth.uid in c.memberIds; }
+
+      match /messages/{mid} {
+        function canSend(c) {
+          let other = c.memberIds[0] == request.auth.uid ? c.memberIds[1] : c.memberIds[0];
+          let d = request.resource.data;
+          return isMem(c) && c.status == 'active' && request.time < c.expiresAt
+            && selfOk() && standing(other)
+            && !exists(/databases/$(database)/documents/blocks/$(request.auth.uid)/blocked/$(other))
+            && !exists(/databases/$(database)/documents/blocks/$(other)/blocked/$(request.auth.uid))
+            && d.senderId == request.auth.uid && d.createdAt == request.time
+            // message id = sender_count: ties each message to the rate-limited counter in the same batch
+            && mid == request.auth.uid + '_' + string(getAfter(/databases/$(database)/documents/connections/$(cid)/members/$(request.auth.uid)).data.count)
+            && (
+              (d.type == 'text' && d.keys().hasOnly(['senderId', 'type', 'text', 'createdAt']) && d.text is string && d.text.size() >= 1 && d.text.size() <= 2000)
+              || (d.type == 'image' && d.keys().hasOnly(['senderId', 'type', 'bytes', 'mime', 'width', 'height', 'createdAt'])
+                  && d.bytes is bytes && d.bytes.size() <= 600000 && d.mime in ['image/webp', 'image/jpeg'] && d.width is int && d.height is int)
+              || (d.type == 'voice' && d.keys().hasOnly(['senderId', 'type', 'bytes', 'mime', 'durationMs', 'waveform', 'createdAt'])
+                  && d.bytes is bytes && d.bytes.size() <= 700000 && d.mime in ['audio/webm', 'audio/ogg', 'audio/mp4']
+                  && d.durationMs is int && d.durationMs >= 500 && d.durationMs <= 120000 && d.waveform is list && d.waveform.size() <= 64)
+            );
+        }
+        // members read for 48h after expiry, then it is gone; a reported conversation stays readable by admins
+        allow get, list: if (isMem(conn()) && selfOk() && conn().expiresAt + duration.value(48, 'h') > request.time && conn().status != 'blocked')
+          || (isAdmin() && exists(/databases/$(database)/documents/reportedConnections/$(cid)));
+        allow create: if canSend(conn());
+        // client-side retention sweep: any member may purge 7 days after the end, unless it is report evidence
+        allow delete: if isMem(conn()) && conn().expiresAt + duration.value(7, 'd') < request.time
+          && !exists(/databases/$(database)/documents/reportedConnections/$(cid));
+      }
+
+      // per-member counter: rate limit (1/s, 30/min) and the "talked enough to rate" gate
+      match /members/{uid} {
+        allow get: if isMem(conn());
+        allow create: if isSelf(uid) && isMem(conn()) && request.resource.data.keys().hasOnly(['count', 'lastAt', 'winStart', 'winCount'])
+          && request.resource.data.count == 1 && request.resource.data.lastAt == request.time
+          && request.resource.data.winStart == request.time && request.resource.data.winCount == 1
+          && existsAfter(/databases/$(database)/documents/connections/$(cid)/messages/$(uid + '_1'));
+        allow update: if isSelf(uid) && isMem(conn()) && request.resource.data.keys().hasOnly(['count', 'lastAt', 'winStart', 'winCount'])
+          && request.resource.data.count == resource.data.count + 1 && request.resource.data.lastAt == request.time
+          && resource.data.lastAt + duration.value(1, 's') <= request.time
+          && (resource.data.winStart + duration.value(60, 's') < request.time
+              ? (request.resource.data.winStart == request.time && request.resource.data.winCount == 1)
+              : (request.resource.data.winStart == resource.data.winStart && request.resource.data.winCount == resource.data.winCount + 1 && request.resource.data.winCount <= 30))
+          && existsAfter(/databases/$(database)/documents/connections/$(cid)/messages/$(uid + '_' + string(request.resource.data.count)));
+        allow delete: if isMem(conn()) && conn().expiresAt + duration.value(7, 'd') < request.time;
+      }
+
+      match /reads/{uid} {
+        allow get, list: if isMem(conn());
+        allow create, update: if isSelf(uid) && isMem(conn()) && selfOk() && request.resource.data.keys().hasOnly(['lastReadAt']) && request.resource.data.lastReadAt == request.time;
+        allow delete: if isMem(conn()) && conn().expiresAt + duration.value(7, 'd') < request.time;
+      }
+    }
+
+    // =========================================================== ratings
+    // 1 per (connection, rater); only after the end; both people must have sent 3+ messages
+    match /ratings/{rid} {
+      allow get: if authed() && rid.matches('.*_' + request.auth.uid);
+      allow create: if authed() && selfOk() && validRating(rid);
+      function validRating(id) {
+        let d = request.resource.data;
+        let c = get(/databases/$(database)/documents/connections/$(d.connectionId)).data;
+        return d.keys().hasOnly(['connectionId', 'raterId', 'ratedId', 'score', 'feedback', 'createdAt'])
+          && id == d.connectionId + '_' + request.auth.uid && d.raterId == request.auth.uid && d.ratedId != request.auth.uid
+          && c.memberIds.hasAll([d.raterId, d.ratedId])
+          && (request.time > c.expiresAt || c.status != 'active') && request.time < c.expiresAt + duration.value(7, 'd')
+          && d.score is int && d.score >= 1 && d.score <= 100
+          && d.feedback is string && d.feedback.size() <= 280 && d.createdAt == request.time
+          && get(/databases/$(database)/documents/connections/$(d.connectionId)/members/$(d.raterId)).data.count >= 3
+          && get(/databases/$(database)/documents/connections/$(d.connectionId)/members/$(d.ratedId)).data.count >= 3
+          && existsAfter(/databases/$(database)/documents/scores/$(d.ratedId));
+      }
+    }
+
+    // public histogram of received ratings (10 buckets). Each rating may add exactly +1 to exactly one bucket.
+    match /scores/{uid} {
+      allow get: if isAdmin() || isSelf(uid) || (authed() && selfOk() && peerVisible(uid));
+      function bucketKey(score) { return 'b' + string(int(math.floor((score - 1) / 10.0))); }
+      function ratingOk(d) {
+        let r = getAfter(/databases/$(database)/documents/ratings/$(d.lastRatingId)).data;
+        return r.ratedId == uid && r.raterId == request.auth.uid && r.createdAt == request.time;
+      }
+      allow create: if authed() && request.resource.data.keys().hasOnly(['b0', 'b1', 'b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'b9', 'n', 'lastRatingId'])
+        && request.resource.data.n == 1 && ratingOk(request.resource.data)
+        && request.resource.data[bucketKey(getAfter(/databases/$(database)/documents/ratings/$(request.resource.data.lastRatingId)).data.score)] == 1
+        && request.resource.data.b0 + request.resource.data.b1 + request.resource.data.b2 + request.resource.data.b3 + request.resource.data.b4
+           + request.resource.data.b5 + request.resource.data.b6 + request.resource.data.b7 + request.resource.data.b8 + request.resource.data.b9 == 1;
+      allow update: if authed() && ratingOk(request.resource.data) && request.resource.data.lastRatingId != resource.data.lastRatingId
+        && request.resource.data.n == resource.data.n + 1
+        && onlyChanges([bucketKey(getAfter(/databases/$(database)/documents/ratings/$(request.resource.data.lastRatingId)).data.score), 'n', 'lastRatingId'])
+        && request.resource.data[bucketKey(getAfter(/databases/$(database)/documents/ratings/$(request.resource.data.lastRatingId)).data.score)]
+           == resource.data[bucketKey(getAfter(/databases/$(database)/documents/ratings/$(request.resource.data.lastRatingId)).data.score)] + 1;
+    }
+  }
+}
